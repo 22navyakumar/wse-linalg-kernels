@@ -15,7 +15,7 @@ and calibrating them.
 | Part | State |
 |---|---|
 | `wsekit` model, autotuner, calibration | Runs anywhere. 105 tests check every kernel and configuration against NumPy. |
-| `csl/` kernels and host scripts | Written against the SDK 1.x docs. **Not yet compiled or run**: the SDK needs approved access ([docs/SETUP.md](docs/SETUP.md)). |
+| `csl/` kernels and host scripts | Targets SDK 2.10 (ported using the official 2.10 examples). **Not yet compiled or run**: the SDK needs approved access ([docs/SETUP.md](docs/SETUP.md)). |
 | Performance numbers | Every number in `results/` so far comes from the **model**, not from measurement. Measured simulator cycles go in `results/measured/`. |
 
 None of the numbers in this repo are measured performance claims. The

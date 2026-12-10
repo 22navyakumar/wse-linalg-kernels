@@ -36,12 +36,23 @@ Time estimates are rough; tick items off as they land.
 - [ ] Re-run `wsekit.bench report` with calibrated parameters
 - [ ] Write the technical report (results/REPORT.md) using measured numbers only
 
-## Known SDK-version risks (check these first if compilation fails)
-- `@rpc(@get_data_task_id(sys_mod.LAUNCH))`: newer SDKs may not need or allow it.
-- Queue setup: on WSE-3, `@initialize_queue` is required (handled in GEMV, but
-  check the collectives-based kernels too).
-- `<collectives_2d>` import parameters and the `broadcast` /
-  `reduce_fadd` / `reduce_fmax` signatures: compare with the SDK's
-  `gemm-collectives_2d` example.
-- `<math>` f32 exp name (`expf` wrapper in `csl/softmax/pe_program.csl`).
-- `@set_dsd_base_addr` usage in `csl/gemm/pe_program.csl`.
+## SDK 2.10 notes (check these first if compilation fails)
+The kernels were ported to SDK 2.10 using only APIs that appear in the
+official 2.10 examples (github.com/Cerebras/sdk-examples):
+- `param memcpy_params;` / `param c2d_params;` (untyped): `comptime_struct`
+  was removed in 2.10.
+- Fabric queues are initialized explicitly with `@initialize_queue`
+  (automatic input-queue initialization was removed in 2.10). On WSE-3,
+  `fabout_dsd` takes its color from the queue, not `.fabric_color`.
+- No `@rpc(...LAUNCH)` line: 2.10 examples export the function and the host
+  calls `runner.launch(...)`.
+- Collectives: `broadcast`, `gather`, `reduce_fadds` (as in the examples).
+  Softmax computes the row max with gather + local max, since no
+  max-reduce appears in the examples.
+
+Still unverified, because the docs site could not be reached from the
+machine where the port was written:
+- `<math>` exp name: `math.exp_f32` in `csl/softmax/pe_program.csl` (single
+  `expf` wrapper; `sqrt_f32` is confirmed in the examples).
+- Pointer-to-element casts `@ptrcast([*]f32, &A_tile[off])` in
+  `csl/gemm/pe_program.csl` (the 25-pt-stencil example uses the 2D form).

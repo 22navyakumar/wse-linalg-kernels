@@ -72,5 +72,4 @@ cd csl/gemv && ./commands.sh 2 2 8 8
 ```
 
 Expected: `SUCCESS ... cycles=<n>`. If compilation fails, start with the
-version-sensitive lines listed in docs/ROADMAP.md under "Known SDK-version
-risks".
+notes in docs/ROADMAP.md under "SDK 2.10 notes".

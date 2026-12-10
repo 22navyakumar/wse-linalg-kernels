@@ -1,14 +1,17 @@
-// Per-PE two-pass softmax. Phases (each ends in a collectives callback):
-//   0 local max  -> reduce_fmax to px=0
-//   1            -> broadcast global max from px=0
-//   2 exp, local sum -> reduce_fadd to px=0
-//   3            -> broadcast global sum from px=0
-//   4 scale by 1/sum, done
+// Per-PE two-pass softmax (SDK 2.10). Each phase ends in a collectives
+// callback that re-runs `step` (pattern from the SDK's topic-11-collectives):
+//   main     local row max            -> gather maxima to px = 0
+//   phase 1  px=0: max over gathered  -> broadcast global max
+//   phase 2  exp, local row sum       -> reduce_fadds to px = 0
+//   phase 3                           -> broadcast global sum
+//   phase 4  scale by 1/sum, done
+// The max uses gather + local max because only reduce_fadds is confirmed in
+// the SDK examples; swap in a max-reduce if your <collectives_2d> has one.
 
-param memcpy_params: comptime_struct;
-param c2d_params: comptime_struct;
-param Mt: u16;
-param Nt: u16;
+param memcpy_params;
+param c2d_params;
+param Mt: i16;
+param Nt: i16;
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const timestamp = @import_module("<time>");
@@ -22,68 +25,81 @@ const mpi_x = @import_module("<collectives_2d/pe>", .{
   .src1_dsr_ids = [1]u16{ 1 },
 });
 
-const step_id: local_task_id = @get_local_task_id(9);
+const PW = @get_rectangle().width;
+const step_id: local_task_id = @get_local_task_id(12);
 
-var X = @zeros([Mt * Nt]f32);
-var loc = @zeros([Mt]f32);     // local row max / sum
-var glob = @zeros([Mt]f32);    // reduced value (valid on px = 0 after reduce,
-                               // everywhere after broadcast)
+var X = @zeros([Mt * Nt]f32);     // column-major tile, overwritten with Y
+var loc = @zeros([Mt]f32);        // local row max / sum
+var glob = @zeros([Mt]f32);       // global row max / sum
+var gath = @zeros([PW * Mt]f32);  // gathered maxima (used on px = 0)
 var phase: u16 = 0;
 
 var tsc_start = @zeros([timestamp.tsc_size_words]u16);
 var tsc_end = @zeros([timestamp.tsc_size_words]u16);
 var time_buf = @zeros([3]f32);
-var X_ptr: [*]f32 = &X;
-var time_ptr: [*]f32 = &time_buf;
+var ptr_X: [*]f32 = &X;
+var ptr_time: [*]f32 = &time_buf;
 
-const loc_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> loc[i] });
-const X_col0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> X[i] });
+var loc_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &loc, .extent = Mt });
 
-// Single place to adapt if your SDK's <math> names the f32 exp differently.
+// Single place to adapt if <math> names the f32 exp differently
+// (the examples confirm math.sqrt_f32, so exp_f32 follows that pattern).
 fn expf(v: f32) f32 { return math.exp_f32(v); }
 
 fn local_max() void {
-  var col = X_col0;
+  var col = @get_dsd(mem1d_dsd, .{ .base_address = &X, .extent = Mt });
   @fmovs(loc_dsd, col);
-  for (@range(u16, Nt)) |_| {
+  for (@range(i16, Nt)) |_| {
     @fmaxs(loc_dsd, loc_dsd, col);
     col = @increment_dsd_offset(col, Mt, f32);
   }
 }
 
+fn global_max_on_root() void {
+  for (@range(i16, Mt)) |i| {
+    var m = gath[i];
+    for (@range(u16, PW)) |j| {
+      const v = gath[j * @as(u16, Mt) + @as(u16, i)];
+      if (v > m) { m = v; }
+    }
+    glob[i] = m;
+  }
+}
+
 fn exp_and_local_sum() void {
-  for (@range(u16, Nt)) |n| {
-    for (@range(u16, Mt)) |i| {
+  for (@range(i16, Nt)) |n| {
+    for (@range(i16, Mt)) |i| {
       X[n * Mt + i] = expf(X[n * Mt + i] - glob[i]);
     }
   }
   @fmovs(loc_dsd, 0.0);
-  var col = X_col0;
-  for (@range(u16, Nt)) |_| {
+  var col = @get_dsd(mem1d_dsd, .{ .base_address = &X, .extent = Mt });
+  for (@range(i16, Nt)) |_| {
     @fadds(loc_dsd, loc_dsd, col);
     col = @increment_dsd_offset(col, Mt, f32);
   }
 }
 
 fn scale() void {
-  for (@range(u16, Mt)) |i| { glob[i] = 1.0 / glob[i]; }
-  for (@range(u16, Nt)) |n| {
-    for (@range(u16, Mt)) |i| { X[n * Mt + i] *= glob[i]; }
+  for (@range(i16, Mt)) |i| { glob[i] = 1.0 / glob[i]; }
+  for (@range(i16, Nt)) |n| {
+    for (@range(i16, Mt)) |i| { X[n * Mt + i] *= glob[i]; }
   }
 }
-
-const loc_u32 = @ptrcast([*]u32, &loc);
-const glob_u32 = @ptrcast([*]u32, &glob);
 
 task step() void {
   phase += 1;
   switch (phase) {
-    1 => mpi_x.broadcast(0, glob_u32, Mt, step_id),
+    1 => {
+      if (mpi_x.pe_id == 0) { global_max_on_root(); }
+      mpi_x.broadcast(0, @ptrcast([*]u32, &glob), @as(u16, Mt), step_id);
+    },
     2 => {
       exp_and_local_sum();
-      mpi_x.reduce_fadd(0, loc_u32, glob_u32, Mt, step_id);
+      mpi_x.reduce_fadds(0, @ptrcast([*]f32, &loc), @ptrcast([*]f32, &glob),
+                         @as(u16, Mt), step_id);
     },
-    3 => mpi_x.broadcast(0, glob_u32, Mt, step_id),
+    3 => mpi_x.broadcast(0, @ptrcast([*]u32, &glob), @as(u16, Mt), step_id),
     4 => {
       scale();
       timestamp.get_timestamp(&tsc_end);
@@ -102,13 +118,13 @@ fn main() void {
   timestamp.enable_tsc();
   timestamp.get_timestamp(&tsc_start);
   local_max();
-  mpi_x.reduce_fmax(0, loc_u32, glob_u32, Mt, step_id);
+  mpi_x.gather(0, @ptrcast([*]u32, &loc), @ptrcast([*]u32, &gath),
+               @as(u16, Mt), step_id);
 }
 
 comptime {
   @bind_local_task(step, step_id);
-  @export_symbol(X_ptr, "X");
-  @export_symbol(time_ptr, "time_buf");
+  @export_symbol(ptr_X, "X");
+  @export_symbol(ptr_time, "time_buf");
   @export_symbol(main);
-  @rpc(@get_data_task_id(sys_mod.LAUNCH));  // remove if your SDK version rejects it
 }

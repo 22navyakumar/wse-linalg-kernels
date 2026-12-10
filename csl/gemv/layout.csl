@@ -6,8 +6,8 @@
 // by column ("checkerboard") because one color cannot be both received from
 // WEST and sent EAST from the ramp on the same router.
 //
-// Status: written against SDK 1.x docs; compile and validate with
-// commands.sh before trusting it.
+// Targets SDK 2.10 (conventions from the SDK's gemv-08-routes-3 tutorial).
+// Not yet compiled: validate with commands.sh before trusting it.
 
 param kernel_w: i16;   // pw: PEs along x (splits columns of A)
 param kernel_h: i16;   // ph: PEs along y (splits rows of A)

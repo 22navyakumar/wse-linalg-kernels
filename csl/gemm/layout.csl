@@ -10,7 +10,8 @@
 // The model in wsekit/kernels/gemm.py also supports rectangular meshes;
 // this kernel keeps the square-mesh restriction of the collectives example.
 //
-// Status: written against SDK 1.x docs; compile and validate before use.
+// Targets SDK 2.10 (conventions from the SDK's gemm-collectives_2d example).
+// Not yet compiled: validate with commands.sh before trusting it.
 
 param P: u16;
 param Mt: u16;
@@ -33,9 +34,9 @@ layout {
     for (@range(u16, P)) |py| {
       const c2d_params = c2d.get_params(px, py, .{
         .x_colors      = .{ @get_color(0), @get_color(1) },
-        .x_entrypoints = .{ @get_local_task_id(12), @get_local_task_id(13) },
-        .y_colors      = .{ @get_color(2), @get_color(3) },
-        .y_entrypoints = .{ @get_local_task_id(14), @get_local_task_id(15) },
+        .x_entrypoints = .{ @get_local_task_id(8), @get_local_task_id(9) },
+        .y_colors      = .{ @get_color(4), @get_color(5) },
+        .y_entrypoints = .{ @get_local_task_id(10), @get_local_task_id(11) },
       });
       @set_tile_code(px, py, "pe_program.csl", .{
         .memcpy_params = memcpy.get_params(px),

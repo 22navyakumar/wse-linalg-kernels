@@ -1,0 +1,59 @@
+// Distributed GEMV  y = A x + b  on a kernel_w x kernel_h rectangle of PEs.
+//
+// PE (px, py) holds the column-major tile A[py*Mt:(py+1)*Mt, px*Nt:(px+1)*Nt]
+// and x[px*Nt:(px+1)*Nt]. Partial results stream west->east along each PE
+// row with cut-through accumulation (chain reduction). Two colors alternate
+// by column ("checkerboard") because one color cannot be both received from
+// WEST and sent EAST from the ramp on the same router.
+//
+// Status: written against SDK 1.x docs; compile and validate with
+// commands.sh before trusting it.
+
+param kernel_w: i16;   // pw: PEs along x (splits columns of A)
+param kernel_h: i16;   // ph: PEs along y (splits rows of A)
+param Mt: i16;         // rows of A per PE
+param Nt: i16;         // columns of A per PE
+
+const c_even: color = @get_color(0);   // sent by even columns
+const c_odd:  color = @get_color(1);   // sent by odd columns
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = kernel_w,
+  .height = kernel_h,
+});
+
+layout {
+  @set_rectangle(kernel_w, kernel_h);
+
+  for (@range(i16, kernel_w)) |px| {
+    const send_c: color = if (px % 2 == 0) c_even else c_odd;
+    const recv_c: color = if (px % 2 == 0) c_odd else c_even;
+    const is_first = px == 0;
+    const is_last = px == kernel_w - 1;
+
+    for (@range(i16, kernel_h)) |py| {
+      @set_tile_code(px, py, "pe_program.csl", .{
+        .memcpy_params = memcpy.get_params(px),
+        .Mt = Mt,
+        .Nt = Nt,
+        .send_color = send_c,
+        .recv_color = recv_c,
+        .is_first = is_first,
+        .is_last = is_last,
+      });
+
+      if (!is_last) {
+        @set_color_config(px, py, send_c, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{ EAST } } });
+      }
+      if (!is_first) {
+        @set_color_config(px, py, recv_c, .{ .routes = .{ .rx = .{ WEST }, .tx = .{ RAMP } } });
+      }
+    }
+  }
+
+  @export_name("A", [*]f32, true);
+  @export_name("x", [*]f32, true);
+  @export_name("y", [*]f32, true);
+  @export_name("time_buf", [*]f32, true);
+  @export_name("compute", fn()void);
+}

@@ -1,0 +1,41 @@
+// Row-wise softmax of X (M x N) on a kernel_w x kernel_h rectangle of PEs.
+// PE (px, py) holds X[py*Mt.., px*Nt..] column-major. Each softmax row spans a
+// PE row, so the row max and row sum are all-reduced along x with
+// <collectives_2d> (reduce to px = 0, then broadcast): the "two_pass" method
+// from wsekit/kernels/softmax.py. The fused "online" (max, sum) reduction
+// is model-only for now: it needs a custom combine, see docs/ROADMAP.md.
+//
+// Status: written against SDK 1.x docs; compile and validate before use.
+
+param kernel_w: u16;
+param kernel_h: u16;
+param Mt: u16;
+param Nt: u16;
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = kernel_w,
+  .height = kernel_h,
+});
+const c2d = @import_module("<collectives_2d/params>");
+
+layout {
+  @set_rectangle(kernel_w, kernel_h);
+  for (@range(u16, kernel_w)) |px| {
+    for (@range(u16, kernel_h)) |py| {
+      const c2d_params = c2d.get_params(px, py, .{
+        .x_colors      = .{ @get_color(0), @get_color(1) },
+        .x_entrypoints = .{ @get_local_task_id(12), @get_local_task_id(13) },
+        .y_colors      = .{ @get_color(2), @get_color(3) },
+        .y_entrypoints = .{ @get_local_task_id(14), @get_local_task_id(15) },
+      });
+      @set_tile_code(px, py, "pe_program.csl", .{
+        .memcpy_params = memcpy.get_params(px),
+        .c2d_params = c2d_params,
+        .Mt = Mt, .Nt = Nt,
+      });
+    }
+  }
+  @export_name("X", [*]f32, true);
+  @export_name("time_buf", [*]f32, true);
+  @export_name("main", fn()void);
+}

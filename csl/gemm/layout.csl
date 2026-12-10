@@ -1,0 +1,53 @@
+// SUMMA GEMM  C = A B  on a P x P rectangle of PEs, using the SDK's
+// <collectives_2d> library for row/column broadcasts.
+//
+// PE (px, py): A tile  A[py*Mt.., px*Kt..]  column-major (Mt x Kt)
+//              B tile  B[py*Kt.., px*Nt..]  row-major    (Kt x Nt)
+//              C tile  C[py*Mt.., px*Nt..]  column-major (Mt x Nt)
+// K = P*Kt is processed in panels of kb columns of A / rows of B; with these
+// storage orders every panel is contiguous, so a broadcast is one DSD.
+//
+// The model in wsekit/kernels/gemm.py also supports rectangular meshes;
+// this kernel keeps the square-mesh restriction of the collectives example.
+//
+// Status: written against SDK 1.x docs; compile and validate before use.
+
+param P: u16;
+param Mt: u16;
+param Kt: u16;
+param Nt: u16;
+param kb: u16;     // panel width, must divide Kt
+param nbuf: u16;   // 1 = single buffer, 2 = double buffer
+
+const memcpy = @import_module("<memcpy/get_params>", .{
+  .width = P,
+  .height = P,
+});
+
+const c2d = @import_module("<collectives_2d/params>");
+
+layout {
+  @set_rectangle(P, P);
+
+  for (@range(u16, P)) |px| {
+    for (@range(u16, P)) |py| {
+      const c2d_params = c2d.get_params(px, py, .{
+        .x_colors      = .{ @get_color(0), @get_color(1) },
+        .x_entrypoints = .{ @get_local_task_id(12), @get_local_task_id(13) },
+        .y_colors      = .{ @get_color(2), @get_color(3) },
+        .y_entrypoints = .{ @get_local_task_id(14), @get_local_task_id(15) },
+      });
+      @set_tile_code(px, py, "pe_program.csl", .{
+        .memcpy_params = memcpy.get_params(px),
+        .c2d_params = c2d_params,
+        .Mt = Mt, .Kt = Kt, .Nt = Nt, .kb = kb, .nbuf = nbuf,
+      });
+    }
+  }
+
+  @export_name("A", [*]f32, true);
+  @export_name("B", [*]f32, true);
+  @export_name("C", [*]f32, true);
+  @export_name("time_buf", [*]f32, true);
+  @export_name("main", fn()void);
+}

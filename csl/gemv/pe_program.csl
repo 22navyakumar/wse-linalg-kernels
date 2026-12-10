@@ -1,0 +1,91 @@
+// Per-PE program for the chain-reduction GEMV. See layout.csl.
+
+param memcpy_params: comptime_struct;
+param Mt: i16;
+param Nt: i16;
+param send_color: color;
+param recv_color: color;
+param is_first: bool;
+param is_last: bool;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const send_oq = @get_output_queue(2);
+const recv_iq = @get_input_queue(2);
+const exit_id: local_task_id = @get_local_task_id(9);
+
+// ---------------------------------------------------------------- memory
+var A: [Mt * Nt]f32;          // column-major tile
+var x: [Nt]f32;
+var y: [Mt]f32;               // host writes b on column 0, zeros elsewhere
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end = @zeros([timestamp.tsc_size_words]u16);
+var time_buf = @zeros([3]f32);  // two 48-bit timestamps packed for the host
+
+var A_ptr: [*]f32 = &A;
+var x_ptr: [*]f32 = &x;
+var y_ptr: [*]f32 = &y;
+var time_ptr: [*]f32 = &time_buf;
+
+// ------------------------------------------------------------------ DSDs
+const y_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> y[i] });
+const A_col0 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A[i] });
+
+const out_dsd = @get_dsd(fabout_dsd, .{
+  .extent = Mt, .fabric_color = send_color, .output_queue = send_oq,
+});
+const in_dsd = @get_dsd(fabin_dsd, .{
+  .extent = Mt, .fabric_color = recv_color, .input_queue = recv_iq,
+});
+
+// --------------------------------------------------------------- compute
+fn compute() void {
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+
+  // Local product as Nt column AXPYs: y += A[:, k] * x[k]
+  var a_col = A_col0;
+  for (@range(i16, Nt)) |k| {
+    @fmacs(y_dsd, y_dsd, a_col, x[k]);
+    a_col = @increment_dsd_offset(a_col, Mt, f32);
+  }
+
+  // Chain reduction, cut-through: each middle PE adds the incoming stream
+  // to its partial and forwards it east in a single fused instruction.
+  if (is_first and is_last) {
+    @activate(exit_id);
+  } else if (is_first) {
+    @fmovs(out_dsd, y_dsd, .{ .async = true, .activate = exit_id });
+  } else if (is_last) {
+    @fadds(y_dsd, y_dsd, in_dsd, .{ .async = true, .activate = exit_id });
+  } else {
+    @fadds(out_dsd, in_dsd, y_dsd, .{ .async = true, .activate = exit_id });
+  }
+}
+
+task exit_task() void {
+  timestamp.get_timestamp(&tsc_end);
+  // Pack start/end (3 x u16 each) into three 32-bit words.
+  time_buf[0] = @bitcast(f32, (@as(u32, tsc_start[1]) << 16) | @as(u32, tsc_start[0]));
+  time_buf[1] = @bitcast(f32, (@as(u32, tsc_end[0]) << 16) | @as(u32, tsc_start[2]));
+  time_buf[2] = @bitcast(f32, (@as(u32, tsc_end[2]) << 16) | @as(u32, tsc_end[1]));
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @bind_local_task(exit_task, exit_id);
+
+  if (@is_arch("wse3")) {
+    if (!is_last) { @initialize_queue(send_oq, .{ .color = send_color }); }
+    if (!is_first) { @initialize_queue(recv_iq, .{ .color = recv_color }); }
+  }
+
+  @export_symbol(A_ptr, "A");
+  @export_symbol(x_ptr, "x");
+  @export_symbol(y_ptr, "y");
+  @export_symbol(time_ptr, "time_buf");
+  @export_symbol(compute);
+  @rpc(@get_data_task_id(sys_mod.LAUNCH));  // remove if your SDK version rejects it
+}

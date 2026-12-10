@@ -1,0 +1,148 @@
+// Per-PE SUMMA program. See layout.csl.
+//
+// Pipeline per panel s (S = P * Kt/kb panels):
+//   post row broadcast of A panel s and column broadcast of B panel s
+//   -> both callbacks fired -> [nbuf == 2: post broadcasts for s+1 into the
+//   other buffer] -> rank-kb update with panel s -> [nbuf == 1: post s+1].
+// A PE posts a receive only once its buffer is free (its previous compute on
+// that buffer has returned), so double buffering is race-free.
+
+param memcpy_params: comptime_struct;
+param c2d_params: comptime_struct;
+param Mt: u16;
+param Kt: u16;
+param Nt: u16;
+param kb: u16;
+param nbuf: u16;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timestamp = @import_module("<time>");
+
+const mpi_x = @import_module("<collectives_2d/pe>", .{
+  .dim_params = c2d_params.x,
+  .queues = [2]u16{ 2, 4 },
+  .dest_dsr_ids = [1]u16{ 1 },
+  .src0_dsr_ids = [1]u16{ 1 },
+  .src1_dsr_ids = [1]u16{ 1 },
+});
+const mpi_y = @import_module("<collectives_2d/pe>", .{
+  .dim_params = c2d_params.y,
+  .queues = [2]u16{ 3, 5 },
+  .dest_dsr_ids = [1]u16{ 2 },
+  .src0_dsr_ids = [1]u16{ 2 },
+  .src1_dsr_ids = [1]u16{ 2 },
+});
+
+const x_done_id: local_task_id = @get_local_task_id(9);
+const y_done_id: local_task_id = @get_local_task_id(10);
+
+const panels_per_chunk: u16 = Kt / kb;
+
+// ---------------------------------------------------------------- memory
+var A = @zeros([Mt * Kt]f32);
+var B = @zeros([Kt * Nt]f32);
+var C = @zeros([Mt * Nt]f32);
+var A_buf = @zeros([nbuf * Mt * kb]f32);
+var B_buf = @zeros([nbuf * kb * Nt]f32);
+
+var tsc_start = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end = @zeros([timestamp.tsc_size_words]u16);
+var time_buf = @zeros([3]f32);
+
+var A_ptr: [*]f32 = &A;
+var B_ptr: [*]f32 = &B;
+var C_ptr: [*]f32 = &C;
+var time_ptr: [*]f32 = &time_buf;
+
+var px: u16 = 0;
+var py: u16 = 0;
+var n_steps: u16 = 0;
+var posted: u16 = 0;     // panels whose broadcasts have been posted
+var computed: u16 = 0;   // panels whose rank-kb update is done
+var arrived: u16 = 0;    // callbacks received for panel `computed`
+
+// Panel s lives in K-chunk s / panels_per_chunk at offset (s % ppc) * kb.
+fn a_panel(s: u16) [*]f32 {
+  const owner = s / panels_per_chunk;
+  if (px == owner) {
+    return &A[(s % panels_per_chunk) * kb * Mt];
+  }
+  return &A_buf[(s % nbuf) * Mt * kb];
+}
+
+fn b_panel(s: u16) [*]f32 {
+  const owner = s / panels_per_chunk;
+  if (py == owner) {
+    return &B[(s % panels_per_chunk) * kb * Nt];
+  }
+  return &B_buf[(s % nbuf) * kb * Nt];
+}
+
+fn post(s: u16) void {
+  const owner = s / panels_per_chunk;
+  mpi_x.broadcast(owner, @ptrcast([*]u32, a_panel(s)), Mt * kb, x_done_id);
+  mpi_y.broadcast(owner, @ptrcast([*]u32, b_panel(s)), kb * Nt, y_done_id);
+  posted += 1;
+}
+
+// C (Mt x Nt, col-major) += Ap (Mt x kb, col-major) * Bp (kb x Nt, row-major)
+fn rank_kb_update(Ap: [*]f32, Bp: [*]f32) void {
+  var c_col = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> C[i] });
+  var a_col = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt} -> A_buf[i] });
+  for (@range(u16, Nt)) |n| {
+    a_col = @set_dsd_base_addr(a_col, Ap);
+    for (@range(u16, kb)) |k| {
+      @fmacs(c_col, c_col, a_col, Bp[k * Nt + n]);
+      a_col = @increment_dsd_offset(a_col, Mt, f32);
+    }
+    c_col = @increment_dsd_offset(c_col, Mt, f32);
+  }
+}
+
+fn on_arrival() void {
+  arrived += 1;
+  if (arrived < 2) return;
+  arrived = 0;
+
+  const s = computed;
+  if (nbuf == 2 and posted < n_steps) post(s + 1);
+  rank_kb_update(a_panel(s), b_panel(s));
+  computed += 1;
+
+  if (computed == n_steps) {
+    timestamp.get_timestamp(&tsc_end);
+    time_buf[0] = @bitcast(f32, (@as(u32, tsc_start[1]) << 16) | @as(u32, tsc_start[0]));
+    time_buf[1] = @bitcast(f32, (@as(u32, tsc_end[0]) << 16) | @as(u32, tsc_start[2]));
+    time_buf[2] = @bitcast(f32, (@as(u32, tsc_end[2]) << 16) | @as(u32, tsc_end[1]));
+    sys_mod.unblock_cmd_stream();
+  } else if (nbuf == 1) {
+    post(computed);
+  }
+}
+
+task x_done() void { on_arrival(); }
+task y_done() void { on_arrival(); }
+
+fn main() void {
+  mpi_x.init();
+  mpi_y.init();
+  px = mpi_x.pe_id;
+  py = mpi_y.pe_id;
+  n_steps = mpi_x.num_pes * panels_per_chunk;
+
+  timestamp.enable_tsc();
+  timestamp.get_timestamp(&tsc_start);
+  post(0);
+}
+
+comptime {
+  @bind_local_task(x_done, x_done_id);
+  @bind_local_task(y_done, y_done_id);
+
+  @export_symbol(A_ptr, "A");
+  @export_symbol(B_ptr, "B");
+  @export_symbol(C_ptr, "C");
+  @export_symbol(time_ptr, "time_buf");
+  @export_symbol(main);
+  @rpc(@get_data_task_id(sys_mod.LAUNCH));  // remove if your SDK version rejects it
+}
